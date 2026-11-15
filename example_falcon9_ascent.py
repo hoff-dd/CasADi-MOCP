@@ -38,6 +38,7 @@ MVAC_MIN_MASS_FLOW = 183.0       # kg/s
 DRAG_AREA = 5.3                  # m^2  (Cd * A)
 STAGING_COAST_TIME = 11.0        # s
 PAYLOAD_GUESS = 15000.0          # kg
+THROTTLE_RATE_WEIGHT = 1e-6
 
 TARGET_ALTITUDE = 280.0e3               # m
 TARGET_INCLINATION = math.radians(51.6)
@@ -128,12 +129,16 @@ def add_vehicle_phase(mocp, phase_name, n_intervals, frame, engine, duration_gue
         pitch = mocp.add_trajectory(phase_name, 'pitch', init=pitch_guess)
         yaw = mocp.add_trajectory(phase_name, 'yaw', init=0.0)
         throttle = mocp.add_trajectory(phase_name, 'throttle', init=1.0)
+        throttle_rate = mocp.add_trajectory(phase_name, 'throttle_rate', init=0.0)
         mocp.add_path_constraint(pitch > -0.2)
         mocp.add_path_constraint(pitch < 0.5 * math.pi + 1.0)
         mocp.add_path_constraint(yaw > -0.5)
         mocp.add_path_constraint(yaw < 0.5)
         mocp.add_path_constraint(throttle > engine.min_mass_flow / engine.max_mass_flow)
         mocp.add_path_constraint(throttle < 1.0)
+
+        mocp.set_derivative(throttle, throttle_rate)
+        mocp.add_mean_objective(THROTTLE_RATE_WEIGHT * throttle_rate ** 2)
 
         mass_flow = engine.count * throttle * (engine.max_mass_flow / MASS_FLOW_SCALE)
         thrust = mass_flow * (engine.exhaust_speed / SPEED_SCALE) \
@@ -152,6 +157,8 @@ def add_vehicle_phase(mocp, phase_name, n_intervals, frame, engine, duration_gue
     mocp.set_derivative(vy, acceleration[1])
     mocp.set_derivative(vz, acceleration[2])
 
+    downrange_angle = casadi.atan2(casadi.norm_2(casadi.cross(frame.up, r)), casadi.dot(frame.up, r))
+    mocp.add_path_output('downrange_km', downrange_angle * LENGTH_SCALE / 1e3)
     mocp.add_path_output('altitude_km', altitude * LENGTH_SCALE / 1e3)
     mocp.add_path_output('speed_km_s', speed * SPEED_SCALE / 1e3)
     mocp.add_path_output('dynamic_pressure_kPa', dynamic_pressure * PRESSURE_SCALE / 1e3)
@@ -241,7 +248,7 @@ def build_problem(frame, n_intervals=8):
 
     return mocp, (boost, coast, insertion), payload
 
-def solve_ascent():
+def solve_ascent(refined_intervals=16):
     frame = solve_launch_direction()
     mocp, phases, payload = build_problem(frame)
     atmosphere_scale = mocp.get_parameter('atmosphere_scale')
@@ -249,6 +256,11 @@ def solve_ascent():
     mocp.set_value(atmosphere_scale, 0.0)
     mocp.solve()
     mocp.set_value(atmosphere_scale, 1.0)
+    mocp.solve()
+
+    for phase in phases:
+        if phase.pitch is not None:
+            mocp.phases[phase.name].change_time_resolution(refined_intervals)
 
     _, slack_values = mocp.solve()
 
@@ -277,6 +289,53 @@ def print_trajectory(mocp, phases):
                           math.degrees(pitch), math.degrees(yaw), throttle))
         time_offset += duration
 
+def plot_trajectory(mocp, phases, file_prefix='falcon9_ascent'):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    panels = (
+        ('outputs', 'altitude_km', 'altitude [km]', 1.0),
+        ('outputs', 'speed_km_s', 'inertial speed [km/s]', 1.0),
+        ('outputs', 'dynamic_pressure_kPa', 'dynamic pressure [kPa]', 1.0),
+        ('outputs', 'mass_t', 'mass [t]', 1.0),
+        ('trajectories', 'pitch', 'pitch [deg]', 180.0 / math.pi),
+        ('trajectories', 'throttle', 'throttle [-]', 1.0),
+    )
+    profile, axes = plt.subplots(3, 2, figsize=(10, 9), sharex=True)
+    path, path_axes = plt.subplots(figsize=(10, 4))
+
+    time_offset = 0.0
+    for colour, phase in zip(('tab:blue', 'tab:orange', 'tab:green'), phases):
+        samples = mocp.phases[phase.name].interpolate()
+        duration = samples['duration'] * TIME_SCALE
+        t = [time_offset + tau * duration for tau in samples['tau_grid']]
+        for ax, (group, name, label, factor) in zip(axes.flat, panels):
+            if name in samples[group]:
+                ax.plot(t, [factor * e for e in samples[group][name]],
+                        color=colour, label=phase.name)
+            ax.set_ylabel(label)
+            ax.grid(True)
+        path_axes.plot(samples['outputs']['downrange_km'], samples['outputs']['altitude_km'], color=colour, label=phase.name)
+        time_offset += duration
+
+    axes[2, 0].set_xlabel('time [s]')
+    axes[2, 1].set_xlabel('time [s]')
+    axes[1, 0].axhline(MAX_DYNAMIC_PRESSURE / 1e3, color='k', linestyle='--', linewidth=0.8)
+    axes[0, 0].legend()
+    profile.suptitle('Falcon 9 ascent to {:.0f} km, {:.1f} deg'.format(TARGET_ALTITUDE / 1e3, math.degrees(TARGET_INCLINATION)))
+    profile.tight_layout()
+    profile.savefig(file_prefix + '_profile.png', dpi=150)
+
+    path_axes.set_xlabel('downrange [km]')
+    path_axes.set_ylabel('altitude [km]')
+    path_axes.grid(True)
+    path_axes.legend()
+    path.tight_layout()
+    path.savefig(file_prefix + '_path.png', dpi=150)
+    plt.close('all')
+    return [file_prefix + '_profile.png', file_prefix + '_path.png']
+
 def main():
     mocp, phases, payload, slack_values = solve_ascent()
     boost, coast, insertion = phases
@@ -298,6 +357,15 @@ def main():
         print('slack {:24s} {:.3e}'.format(name, value))
 
     print_trajectory(mocp, phases)
+
+    try:
+        file_names = plot_trajectory(mocp, phases)
+    except ImportError:
+        print()
+        print('matplotlib is not available, skipping the figures')
+    else:
+        print()
+        print('wrote ' + ', '.join(file_names))
 
 if __name__ == '__main__':
     main()
