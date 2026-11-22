@@ -1,12 +1,21 @@
 """
-Saturn IB Ascent Example
+Falcon 9 Ascent Example
 
-Planar, nonrotating spherical Earth with an atmosphere.
+Spherical, rotating Earth with a rotating atmosphere.
 
 Phases:
     Ascent Burn
     Staging Coast
     Insertion Burn
+
+State per phase: position (rx, ry), velocity (vx, vy) and mass. The control are the thrust direction measured from the
+launch site vertical and yaw, and the engine throttle. The objective is the mass delivered to the parking orbit, with
+the dynamic pressure limit softened by a slack variable.
+
+The launch azimuth is found first with a static problem.
+
+Solved with scaled units to keep NLP conditioned.
+
 """
 
 import math
@@ -14,6 +23,11 @@ import types
 import casadi
 from casadi_mocp import MultiPhaseOptimalControlProblem
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Mission Parameters
+# ---------------------------------------------------------------------------------------------------------------------
+
+# Environment
 EARTH_RADIUS = 6371.0e3             # m
 MU = 3.986004418e14                 # m^3/s^2
 AIR_DENSITY_SEA_LEVEL = 1.225       # kg/m^3
@@ -22,6 +36,7 @@ SCALE_HEIGHT = 7640.0               # m
 EARTH_ROTATION_RATE = 7.2921159e-5  # rad/s
 LAUNCH_LATITUDE = math.radians(28.56)  # Cape Canaveral SLC-40
 
+# Vehicle
 S1_DRY_MASS = 25600.0            # kg
 S1_PROPELLANT = 395700.0         # kg
 S2_DRY_MASS = 3900.0             # kg
@@ -40,10 +55,12 @@ STAGING_COAST_TIME = 11.0        # s
 PAYLOAD_GUESS = 15000.0          # kg
 THROTTLE_RATE_WEIGHT = 1e-6
 
+# Targets
 TARGET_ALTITUDE = 280.0e3               # m
 TARGET_INCLINATION = math.radians(51.6)
 MAX_DYNAMIC_PRESSURE = 25.0e3           # Pa
 
+# Scaling
 STACK_MASS = S1_DRY_MASS + S1_PROPELLANT + S2_DRY_MASS + S2_PROPELLANT
 LENGTH_SCALE = EARTH_RADIUS
 TIME_SCALE = math.sqrt(EARTH_RADIUS ** 3 / MU)
@@ -55,6 +72,7 @@ DENSITY_SCALE = MASS_SCALE / LENGTH_SCALE ** 3
 PRESSURE_SCALE = FORCE_SCALE / LENGTH_SCALE ** 2
 ROTATION_RATE = EARTH_ROTATION_RATE * TIME_SCALE
 
+# Launch Site
 LAUNCH_SITE = casadi.DM([math.cos(LAUNCH_LATITUDE), 0.0, math.sin(LAUNCH_LATITUDE)])
 EARTH_SPIN = casadi.DM([0.0, 0.0, ROTATION_RATE])
 
@@ -110,6 +128,7 @@ def add_vehicle_phase(mocp, phase_name, n_intervals, frame, engine, duration_gue
     altitude = radius - 1.0
     speed = casadi.sqrt(casadi.sumsqr(v) + 1e-8)
 
+    # Atmosphere rotates with ground
     atmosphere_scale = mocp.get_parameter('atmosphere_scale')
     atmosphere_fraction = atmosphere_scale * casadi.exp(-altitude * LENGTH_SCALE / SCALE_HEIGHT)
     air_density = (AIR_DENSITY_SEA_LEVEL / DENSITY_SCALE) * atmosphere_fraction
@@ -137,6 +156,7 @@ def add_vehicle_phase(mocp, phase_name, n_intervals, frame, engine, duration_gue
         mocp.add_path_constraint(throttle > engine.min_mass_flow / engine.max_mass_flow)
         mocp.add_path_constraint(throttle < 1.0)
 
+        # Throttle rate penalty to limit chattering
         mocp.set_derivative(throttle, throttle_rate)
         mocp.add_mean_objective(THROTTLE_RATE_WEIGHT * throttle_rate ** 2)
 
@@ -171,6 +191,7 @@ def add_vehicle_phase(mocp, phase_name, n_intervals, frame, engine, duration_gue
 def build_problem(frame, n_intervals=8):
     mocp = MultiPhaseOptimalControlProblem()
 
+    # Continuation parameter
     mocp.add_parameter('atmosphere_scale', init=1.0)
 
     merlin = types.SimpleNamespace(count=S1_ENGINE_COUNT, exhaust_speed=MERLIN_EXHAUST_SPEED,
@@ -253,6 +274,7 @@ def solve_ascent(refined_intervals=16):
     mocp, phases, payload = build_problem(frame)
     atmosphere_scale = mocp.get_parameter('atmosphere_scale')
 
+    # Solve vacuum problem first
     mocp.set_value(atmosphere_scale, 0.0)
     mocp.solve()
     mocp.set_value(atmosphere_scale, 1.0)

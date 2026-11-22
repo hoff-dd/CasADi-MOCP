@@ -1,5 +1,12 @@
 """
-Brachistochrone example problem
+Brachistochrone Problem Example
+
+A ball slides without friction from (0,0) to (x_end,y_end). The control is the slope angle theta of the wire, measured
+from straight down:
+    dx/dt = v * sin(theta)
+    dy/dt = v * cos(theta)
+    dv/dt = g * cos(theta)
+
 """
 
 import math
@@ -41,6 +48,7 @@ def solve_brachistochrone(n_intervals=6, refined_intervals=24):
     mocp.solve()
     coarse_duration = mocp.get_value(duration)
 
+    # h-refinement: reinterpolate onto a finer mesh and re-solve from there
     mocp.phases['descent'].change_time_resolution(refined_intervals)
     mocp.solve()
 

@@ -4,9 +4,9 @@ Saturn IB Ascent Example
 Planar, nonrotating spherical Earth with an atmosphere.
 
 Phases:
-    Ascent Burn
+    S-IB Ascent Burn
     Staging Coast
-    Insertion Burn
+    S-IVB Insertion Burn
 
 State per phase: position (rx, ry), velocity (vx, vy) and mass. The control is the thrust pitch angle measured from the
 launch site vertical. The objective is the mass delivered to the parking orbit, with the dynamic pressure limit softened
@@ -21,6 +21,11 @@ import types
 import casadi
 from casadi_mocp import MultiPhaseOptimalControlProblem
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Mission Parameters
+# ---------------------------------------------------------------------------------------------------------------------
+
+# Environment
 EARTH_RADIUS = 6371.0e3             # m
 MU = 3.986004418e14                 # m^3/s^2
 G0 = 9.80665                        # m/s^2
@@ -28,6 +33,7 @@ AIR_DENSITY_SEA_LEVEL = 1.225       # kg/m^3
 SCALE_HEIGHT = 8500.0               # m
 EARTH_ROTATION_RATE = 7.2921159e-5  # rad/s (equatorial launch)
 
+# Vehicle
 LIFTOFF_MASS = 590000.0          # kg
 S_IB_PROPELLANT = 413100.0       # kg
 S_IB_DRY_MASS = 41000.0          # kg
@@ -40,9 +46,11 @@ DRAG_AREA = 34.2                 # m^2  (6.6 m diameter)
 DRAG_COEFFICIENT = 0.3
 STAGING_COAST_TIME = 6.0         # s
 
+# Targets
 TARGET_ALTITUDE = 185.0e3        # m
 MAX_DYNAMIC_PRESSURE = 35.0e3    # Pa
 
+# Scaling
 LENGTH_SCALE = EARTH_RADIUS
 TIME_SCALE = math.sqrt(EARTH_RADIUS ** 3 / MU)
 SPEED_SCALE = LENGTH_SCALE / TIME_SCALE
@@ -67,6 +75,7 @@ def add_vehicle_phase(mocp, phase_name, n_intervals, thrust, exhaust_speed,durat
     altitude = radius - 1.0
     speed = casadi.sqrt(vx ** 2 + vy ** 2 + 1e-8)
 
+    # Atmosphere rotates with ground
     air_density = mocp.get_parameter('atmosphere_scale') * (AIR_DENSITY_SEA_LEVEL / DENSITY_SCALE) * casadi.exp(-altitude * LENGTH_SCALE / SCALE_HEIGHT)
     air_relative_velocity = v - ROTATION_RATE * casadi.vertcat(ry, -rx)
     air_speed = casadi.sqrt(casadi.sumsqr(air_relative_velocity) + 1e-8)
@@ -75,6 +84,7 @@ def add_vehicle_phase(mocp, phase_name, n_intervals, thrust, exhaust_speed,durat
 
     acceleration = -r / radius ** 3 - (drag / mass) * (air_relative_velocity / air_speed)
 
+    # Stay above the ground
     mocp.add_path_constraint(rx ** 2 + ry ** 2 > 1.0)
 
     pitch = None
@@ -103,6 +113,7 @@ def add_vehicle_phase(mocp, phase_name, n_intervals, thrust, exhaust_speed,durat
 def build_problem(n_intervals=8):
     mocp = MultiPhaseOptimalControlProblem()
 
+    # Continuation parameter
     mocp.add_parameter('atmosphere_scale', init=1.0)
 
     thrust_1 = S_IB_THRUST / FORCE_SCALE
@@ -167,6 +178,7 @@ def solve_ascent(refined_intervals=16):
     mocp, phases = build_problem()
     atmosphere_scale = mocp.get_parameter('atmosphere_scale')
 
+    # Solve vacuum problem first
     mocp.set_value(atmosphere_scale, 0.0)
     mocp.solve()
     mocp.set_value(atmosphere_scale, 1.0)

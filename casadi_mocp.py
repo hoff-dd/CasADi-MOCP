@@ -31,7 +31,9 @@ INTEGRATION_MATRIX = [
     [               0.05,  0.272222222222222,    0.355555555555556,    0.272222222222222,                 0.05],
 ]
 INTEGRATION_WEIGHTS = [0.05, 0.272222222222222, 0.355555555555556, 0.272222222222222, 0.05]
+# Weights of the Lagrange basis: w_j = 1 / prod_{m != j} (x_j - x_m)
 INTERPOLATION_WEIGHTS = [14.0, -32.6666666666667, 37.3333333333333, -32.6666666666667, 14.0]
+# Dense sampling grid used by Phase.interpolate(), 201 points per interval
 INTERPOLATION_NODES = [i / 200.0 for i in range(201)]
 
 def _lagrange_rows(local_taus):
@@ -47,6 +49,7 @@ def _lagrange_rows(local_taus):
         rows.append(row)
     return rows
 
+# Lagrange interpolation table for the dense sampling grid
 _DENSE_INTERPOLATION_MATRIX = _lagrange_rows(INTERPOLATION_NODES)
 
 def make_phase_nodes(n_intervals):
@@ -79,6 +82,9 @@ def make_phase_interpolation_matrix(n_intervals, tau_evaluation_points):
 
     return M
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Symbol Name Handling
+# ---------------------------------------------------------------------------------------------------------------------
 VariableInfo = collections.namedtuple('VariableInfo', ['flag', 'phase', 'name', 'index'])
 
 def parse_variable_name(name):
@@ -104,6 +110,7 @@ def get_unique_phase_names(sx_list):
     names = [parse_variable_name(v.name()).phase for v in sx_list]
     return list(set(n for n in names if n is not None))
 
+# Auto-generated names for unnamed constraints/objectives
 __generated_names_count = dict()
 
 def make_name_from_caller_info(caller_info):
@@ -128,6 +135,9 @@ def make_name_from_caller_info(caller_info):
     return name
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Problem Definition Objectives
+# ---------------------------------------------------------------------------------------------------------------------
 class Trajectory:
     def __init__(self, phase_name, trajectory_name, n_intervals, init_value, parent_phase):
         if isinstance(init_value, casadi.DM):
@@ -241,6 +251,9 @@ class Phase:
         return result
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# User Facing Problem Container
+# ---------------------------------------------------------------------------------------------------------------------
 class MultiPhaseOptimalControlProblem:
     def __init__(self):
         self.phases = dict()
@@ -249,6 +262,9 @@ class MultiPhaseOptimalControlProblem:
         self.constraints = dict()
         self.objectives = dict()
 
+    # -----------------------------------------------------------------------------------------------------------------
+    # Structure
+    # -----------------------------------------------------------------------------------------------------------------
     def create_phase(self, phase_name, **kwargs):
         assert phase_name not in self.phases
         init = kwargs.get('init', 1.0)
@@ -296,6 +312,9 @@ class MultiPhaseOptimalControlProblem:
         assert self.phases[info.phase].trajectories[info.name].derivative is None
         self.phases[info.phase].trajectories[info.name].derivative = dxdt_fn
 
+    # -----------------------------------------------------------------------------------------------------------------
+    # Boundary Access
+    # -----------------------------------------------------------------------------------------------------------------
     def inital(self, sx_trajectory): return self.start(sx_trajectory)
     def start(self, sx_trajectory): return self._get_boundary(sx_trajectory, 'start')
     def final(self, sx_trajectory): return self.end(sx_trajectory)
@@ -321,6 +340,9 @@ class MultiPhaseOptimalControlProblem:
                 for e in leaves if e['info'].flag == 'T']
         return casadi.substitute([sx], [s[0] for s in subs], [s[1] for s in subs])[0]
 
+    # -----------------------------------------------------------------------------------------------------------------
+    # Value Access
+    # -----------------------------------------------------------------------------------------------------------------
     def get_value(self, sx): return self.access_value(sx)
 
     def set_value(self, sx, value):
@@ -358,6 +380,9 @@ class MultiPhaseOptimalControlProblem:
             [(f.start, f.values[0]) for e in self.phases.values() for f in e.trajectories.values()] + \
             [(f.end, f.values[-1]) for e in self.phases.values() for f in e.trajectories.values()]
 
+    # -----------------------------------------------------------------------------------------------------------------
+    # Constraints and Objectives
+    # -----------------------------------------------------------------------------------------------------------------
     def _add_constraint_impl(self, constraint_expr, name, is_path_constraint):
         assert isinstance(constraint_expr, casadi.SX) and constraint_expr.numel() == 1
         op = constraint_expr.op()
@@ -416,6 +441,9 @@ class MultiPhaseOptimalControlProblem:
         phase.mean_objectives[name] = f
         return name
 
+    # -----------------------------------------------------------------------------------------------------------------
+    # Solve
+    # -----------------------------------------------------------------------------------------------------------------
     def solve(self, **kwargs):
         transcriber = Transcriber(self)
         x_symbol, x_value = transcriber.pack_variables()
@@ -429,6 +457,9 @@ class MultiPhaseOptimalControlProblem:
                         if '/slack' in e[0].name()]
         return (result, slack_values)
 
+# -----------------------------------------------------------------------------------------------------------------
+# Transcription to a standard NLP
+# -----------------------------------------------------------------------------------------------------------------
 BoxConstraint = collections.namedtuple('BoxConstraint', ['variable', 'bound', 'is_upper_bound'])
 
 class Transcriber:
@@ -436,11 +467,13 @@ class Transcriber:
         self.mocp = mocp
         self.phases = {name: TranscribedPhase(mocp.phases[name]) for name in mocp.phases}
 
+        # Overall objective: simple objectives + phase mean-objective quadratures
         total_objective = casadi.SX(0.0)
         total_objective += sum(mocp.objectives.values())
         for tp in self.phases.values():
             total_objective += sum(tp.mean_objective_integrals.values())
 
+        # Collect constraints (Order: ODE defects, path constraints, simple constraints)
         equality_constraints = []
         inequality_constraints = []
         for tp in self.phases.values():
@@ -455,6 +488,7 @@ class Transcriber:
         equality_constraints = casadi.vertcat(casadi.SX(0, 1), *equality_constraints)
         inequality_constraints = casadi.vertcat(casadi.SX(0, 1), *inequality_constraints)
 
+        # Single variable constraints to IPOPT variable bounds
         eq_box, eq_other, ineq_box, ineq_other = [], [], [], []
         for i in range(inequality_constraints.numel()):
             b = self.parse_box_constraint(inequality_constraints[i])
@@ -568,6 +602,7 @@ class TranscribedPhase:
         self.constraints = {name: TranscribedPathConstraint(ocp_phase.constraints[name], self)
                             for name in ocp_phase.constraints}
 
+        # Mean Objectives
         quadrature_weights = casadi.DM(INTEGRATION_WEIGHTS) / ocp_phase.n_intervals
         for objective_name, dF_dtau in ocp_phase.mean_objectives.items():
             dF_dtau_nodes = self.substitute_nodes(dF_dtau)
@@ -615,6 +650,9 @@ class TranscribedPathConstraint:
         self.ocp_constraint = ocp_constraint
         self.g_nodes = casadi.vertcat(*transcribed_phase.substitute_nodes(ocp_constraint.g))
 
+# ---------------------------------------------------------------------------------------------------------------------
+# IPOPT wrapper with initial guess penalty homotopy
+# ---------------------------------------------------------------------------------------------------------------------
 class HomotopyNlpSolver:
     IPOPT_OPTIONS = {
         'bound_consistency': False,
@@ -644,6 +682,7 @@ class HomotopyNlpSolver:
     def __init__(self, transcriber):
         self.transcriber = transcriber
 
+        # Penalty
         x_names = [n.name() for n in casadi.vertsplit(transcriber.nlp_x)]
         self.y_indices = [i for i, n in enumerate(x_names) if '/slack' not in n]
         y_sym = casadi.vertcat(*[transcriber.nlp_x[i] for i in self.y_indices])
